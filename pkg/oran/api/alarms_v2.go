@@ -276,8 +276,11 @@ func (client *AlarmsV2Client) DeleteSubscription(id uuid.UUID) error {
 	return nil
 }
 
-// PatchSubscription modifies individual fields of an alarm subscription. Only the non-nil fields of the patch will be
-// applied. The ID must be a valid UUID.
+// PatchSubscription modifies individual fields of an alarm subscription using a merge patch. Fields that are omitted from
+// the patch keep their current values, while fields explicitly set to null are cleared. Since the patch type uses
+// nullable.Nullable, the zero value means unspecified rather than null: use nullable.NewNullNullable or Nullable.SetNull to
+// clear consumerSubscriptionId or eventFilter. callback cannot be cleared and the API rejects an explicit null for it. The
+// ID must be a valid UUID.
 func (client *AlarmsV2Client) PatchSubscription(
 	id uuid.UUID, patch AlarmSubscriptionUpdateV2) (AlarmSubscriptionInfoV2, error) {
 	klog.V(100).Infof("Patching subscription with id %v with patch %#v", id, patch)
