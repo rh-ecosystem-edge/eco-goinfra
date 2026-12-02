@@ -1,16 +1,21 @@
 package daemonset
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/clients"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestWithNodeSelector(t *testing.T) {
@@ -505,4 +510,51 @@ func buildValidTestBuilderWithClient(objects []runtime.Object) *Builder {
 	}, corev1.Container{
 		Name: "test-container",
 	})
+}
+
+func TestPullWithContext(t *testing.T) {
+	apiClient := clients.GetTestClients(clients.TestClientParams{K8sMockObjects: []runtime.Object{
+		&appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "operator"}},
+	}})
+	builder, err := PullWithContext(t.Context(), apiClient, "test", "operator")
+	require.NoError(t, err)
+	require.Equal(t, "test", builder.Object.Name)
+	_, err = PullWithContext(t.Context(), apiClient, "missing", "operator")
+	require.True(t, apierrors.IsNotFound(err))
+
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "daemonsets"}, "test", fmt.Errorf("denied"))
+	fakeClient, ok := apiClient.K8sClient.(*k8sfake.Clientset)
+	require.True(t, ok)
+
+	fakeClient.PrependReactor("get", "daemonsets", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, forbidden
+	})
+
+	_, err = PullWithContext(t.Context(), apiClient, "test", "operator")
+	require.ErrorIs(t, err, forbidden)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err = PullWithContext(ctx, apiClient, "test", "operator")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestPullWithContextValidation(t *testing.T) {
+	apiClient := clients.GetTestClients(clients.TestClientParams{})
+	for _, testCase := range []struct {
+		name         string
+		client       *clients.Settings
+		resourceName string
+		namespace    string
+	}{
+		{name: "nil client", resourceName: "test", namespace: "operator"},
+		{name: "empty name", client: apiClient, namespace: "operator"},
+		{name: "empty namespace", client: apiClient, resourceName: "test"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			builder, err := PullWithContext(t.Context(), testCase.client, testCase.resourceName, testCase.namespace)
+			require.Error(t, err)
+			require.Nil(t, builder)
+		})
+	}
 }
