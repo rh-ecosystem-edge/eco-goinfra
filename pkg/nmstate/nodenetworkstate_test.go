@@ -378,6 +378,60 @@ func TestStateBuilderGetInterfaceAltnames(t *testing.T) {
 	}
 }
 
+// TestDesiredStateUnmarshalOVNBridgePortWithOvsDb ensures NNS state with nested ovs-db on
+// bridge ports unmarshals and NNS helpers still work.
+func TestDesiredStateUnmarshalOVNBridgePortWithOvsDb(t *testing.T) {
+	rawState := []byte(`
+interfaces:
+- name: ensf0
+  type: ethernet
+  state: up
+  mac-address: "52:54:00:12:34:56"
+  pci-address: "0000:00:03.0"
+  alt-names:
+  - name: eth-alt1
+  - name: eth-alt2
+- name: br-ex
+  type: ovs-bridge
+  state: up
+  bridge:
+    port:
+    - name: ensf0
+    - name: patch-br-ex_worker0-to-br-int
+      ovs-db:
+        external_ids:
+          ovn-localnet-port: br-ex
+`)
+
+	var currentState DesiredState
+
+	err := yaml.Unmarshal(rawState, &currentState)
+	assert.NoError(t, err)
+	assert.Len(t, currentState.Interfaces, 2)
+
+	brEx := currentState.Interfaces[1]
+	assert.Equal(t, "br-ex", brEx.Name)
+	assert.Len(t, brEx.Bridge.Port, 2)
+	assert.Equal(t, "ensf0", brEx.Bridge.Port[0].Name)
+	assert.Equal(t, "patch-br-ex_worker0-to-br-int", brEx.Bridge.Port[1].Name)
+	assert.NotNil(t, brEx.Bridge.Port[1].OvsDB)
+
+	builder := buildValidNodeNetworkStateTestBuilder(buildTestClientWithDummyNodeNetworkStateObject())
+	builder.Object.Status.CurrentState.Raw = rawState
+
+	names, err := builder.GetInterfaceAltnames(sriovExistingInterface)
+	assert.NoError(t, err)
+	assert.Equal(t, sriovTestAltnames, names)
+
+	mac, err := builder.GetInterfaceMACAddress(sriovExistingInterface)
+	assert.NoError(t, err)
+	assert.Equal(t, sriovTestMACAddress, mac)
+
+	pci, err := builder.GetInterfacePCIAddress(sriovExistingInterface)
+	assert.NoError(t, err)
+	assert.Equal(t, sriovTestPCIAddress, pci)
+}
+
 func TestStateBuilderGetSriovVfs(t *testing.T) {
 	testCases := []struct {
 		testNodeNetState *StateBuilder
