@@ -1,20 +1,16 @@
 package oran
 
 import (
-	"context"
-	"errors"
 	"testing"
+	"time"
 
 	hardwaremanagementv1alpha1 "github.com/openshift-kni/oran-o2ims/api/hardwaremanagement/v1alpha1"
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/clients"
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/internal/common/testhelper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	runtimeclient "sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const testFirmwareCatalogNamespace = "oran-o2ims"
@@ -57,6 +53,7 @@ func TestFirmwareCatalogMethods(t *testing.T) {
 		With(testhelper.NewExistsTestConfig(commonTestConfig)).
 		With(testhelper.NewCreateTestConfig(commonTestConfig)).
 		With(testhelper.NewDeleterTestConfig(commonTestConfig)).
+		With(testhelper.NewUpdateTestConfig(commonTestConfig)).
 		With(testhelper.NewWithOptionsTestConfig(commonTestConfig)).
 		Run(t)
 }
@@ -112,17 +109,77 @@ func TestFirmwareCatalogMissingImage(t *testing.T) {
 	require.ErrorIs(t, err, builder.GetError())
 }
 
-func TestFirmwareCatalogGetImageStatus(t *testing.T) {
+func TestFirmwareCatalogImmutableImageModifiers(t *testing.T) {
+	t.Parallel()
+
+	for _, testCase := range []struct {
+		name   string
+		set    func(*FirmwareCatalogBuilder, string, string) *FirmwareCatalogBuilder
+		value  string
+		result hardwaremanagementv1alpha1.FirmwareImage
+	}{
+		{
+			name:   "URL",
+			set:    (*FirmwareCatalogBuilder).WithImageURL,
+			value:  "https://example.com/new.bin",
+			result: hardwaremanagementv1alpha1.FirmwareImage{Name: "test-image", URL: "https://example.com/new.bin"},
+		},
+		{
+			name:   "version",
+			set:    (*FirmwareCatalogBuilder).WithImageVersion,
+			value:  "2.0",
+			result: hardwaremanagementv1alpha1.FirmwareImage{Name: "test-image", Version: "2.0"},
+		},
+		{
+			name:   "component",
+			set:    (*FirmwareCatalogBuilder).WithImageComponent,
+			value:  hardwaremanagementv1alpha1.ComponentBMC,
+			result: hardwaremanagementv1alpha1.FirmwareImage{Name: "test-image", Component: hardwaremanagementv1alpha1.ComponentBMC},
+		},
+		{
+			name:   "vendor",
+			set:    (*FirmwareCatalogBuilder).WithImageVendor,
+			value:  "new-vendor",
+			result: hardwaremanagementv1alpha1.FirmwareImage{Name: "test-image", Vendor: "new-vendor"},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			testClient := clients.GetTestClients(clients.TestClientParams{})
+			builder := NewFirmwareCatalogBuilder(testClient, hardwaremanagementv1alpha1.FirmwareCatalogName, testFirmwareCatalogNamespace)
+			builder.WithImage(hardwaremanagementv1alpha1.FirmwareImage{Name: testCase.result.Name})
+
+			testCase.set(builder, testCase.result.Name, testCase.value)
+			require.NoError(t, builder.GetError())
+			assert.Equal(t, []hardwaremanagementv1alpha1.FirmwareImage{testCase.result}, builder.Definition.Spec.Images)
+
+			testCase.set(builder, "missing", testCase.value)
+			require.ErrorContains(t, builder.GetError(), `image "missing" not found`)
+		})
+	}
+}
+
+func TestFirmwareCatalogWaitForCondition(t *testing.T) {
 	t.Parallel()
 
 	status := hardwaremanagementv1alpha1.ImageValidationStatus{Name: "test-image", Valid: true, Reason: "Valid"}
+	condition := metav1.Condition{
+		Type:               string(hardwaremanagementv1alpha1.Validation),
+		Status:             metav1.ConditionTrue,
+		Reason:             "Valid",
+		Message:            "All firmware images are valid",
+		ObservedGeneration: 2,
+	}
 	catalog := &hardwaremanagementv1alpha1.FirmwareCatalog{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      hardwaremanagementv1alpha1.FirmwareCatalogName,
-			Namespace: testFirmwareCatalogNamespace,
+			Name:       hardwaremanagementv1alpha1.FirmwareCatalogName,
+			Namespace:  testFirmwareCatalogNamespace,
+			Generation: condition.ObservedGeneration,
 		},
 		Status: hardwaremanagementv1alpha1.FirmwareCatalogStatus{
 			ImageStatuses: []hardwaremanagementv1alpha1.ImageValidationStatus{status},
+			Conditions:    []metav1.Condition{condition},
 		},
 	}
 	testClient := clients.GetTestClients(clients.TestClientParams{
@@ -130,7 +187,20 @@ func TestFirmwareCatalogGetImageStatus(t *testing.T) {
 		SchemeAttachers: []clients.SchemeAttacher{hardwaremanagementv1alpha1.AddToScheme},
 	})
 
-	builder, err := PullFirmwareCatalog(testClient, catalog.Name, catalog.Namespace)
+	builder := NewFirmwareCatalogBuilder(testClient, catalog.Name, catalog.Namespace)
+	expected := metav1.Condition{
+		Type:               condition.Type,
+		Status:             condition.Status,
+		Message:            "firmware images",
+		ObservedGeneration: 1,
+	}
+
+	_, err := builder.WaitForCondition(expected, 25*time.Millisecond)
+	require.Error(t, err)
+
+	expected.ObservedGeneration = catalog.Generation
+
+	_, err = builder.WaitForCondition(expected, time.Second)
 	require.NoError(t, err)
 
 	observed, found := builder.GetImageStatus(status.Name)
@@ -139,44 +209,4 @@ func TestFirmwareCatalogGetImageStatus(t *testing.T) {
 
 	_, found = builder.GetImageStatus("missing")
 	assert.False(t, found)
-}
-
-func TestFirmwareCatalogUpdateReturnsAPIError(t *testing.T) {
-	t.Parallel()
-
-	apiError := errors.New(`firmware catalog entries are immutable: "test-image": url is immutable`)
-	testClient := clients.GetTestClients(clients.TestClientParams{
-		InterceptorFuncs: interceptor.Funcs{
-			Update: func(context.Context, runtimeclient.WithWatch, runtimeclient.Object, ...runtimeclient.UpdateOption) error {
-				return apiError
-			},
-		},
-	})
-	builder := NewFirmwareCatalogBuilder(testClient, hardwaremanagementv1alpha1.FirmwareCatalogName, testFirmwareCatalogNamespace)
-
-	_, err := builder.Update()
-	require.Equal(t, apiError, err)
-}
-
-func TestFirmwareCatalogUpdatePreservesResourceVersion(t *testing.T) {
-	t.Parallel()
-
-	testClient := clients.GetTestClients(clients.TestClientParams{})
-	builder := NewFirmwareCatalogBuilder(testClient, hardwaremanagementv1alpha1.FirmwareCatalogName, testFirmwareCatalogNamespace)
-	_, err := builder.Create()
-	require.NoError(t, err)
-
-	staleBuilder, err := PullFirmwareCatalog(testClient, builder.Definition.Name, builder.Definition.Namespace)
-	require.NoError(t, err)
-
-	image := hardwaremanagementv1alpha1.FirmwareImage{Name: "test-image"}
-	_, err = builder.WithImage(image).Update()
-	require.NoError(t, err)
-
-	_, err = staleBuilder.WithImage(hardwaremanagementv1alpha1.FirmwareImage{Name: "stale-image"}).Update()
-	require.True(t, k8serrors.IsConflict(err), "expected resource version conflict, got %v", err)
-
-	current, err := builder.Get()
-	require.NoError(t, err)
-	assert.Equal(t, []hardwaremanagementv1alpha1.FirmwareImage{image}, current.Spec.Images)
 }
