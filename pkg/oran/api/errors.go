@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/oran/api/internal/common"
@@ -60,6 +61,9 @@ func (err *Error) Is(target error) bool {
 // to see if a field named ApplicationProblemJSON<status code> exists. If it does, it tries to convert that field to a
 // *ProblemDetails type. If it succeeds, it returns that as an *Error type.
 //
+// The field is nil when the response did not have the application/problem+json content type, for example because a proxy
+// sent it. An error with only the status code is returned then, for which AsAPIError returns nil.
+//
 // This method saves from having to use a switch statement on every API response to convert that response to an *Error
 // type.
 func apiErrorFromResponse[T interface{ StatusCode() int }](resp T) error {
@@ -83,6 +87,11 @@ func apiErrorFromResponse[T interface{ StatusCode() int }](resp T) error {
 		return fmt.Errorf(
 			"cannot create apiError from response: field ApplicationProblemJSON%d is type %T, not *ProblemDetails",
 			resp.StatusCode(), problemField.Interface())
+	}
+
+	if problemDetails == nil {
+		return fmt.Errorf("%d %s: response has no problem details",
+			resp.StatusCode(), http.StatusText(resp.StatusCode()))
 	}
 
 	return (*Error)(problemDetails)
